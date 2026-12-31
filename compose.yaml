@@ -1,0 +1,112 @@
+# Développement local avec Docker Compose 2.23.1 ou ultérieur.
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ivoire
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Renseigner POSTGRES_PASSWORD dans .env}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?Renseigner APP_DB_PASSWORD dans .env}
+    configs:
+      - source: init_db
+        target: /docker-entrypoint-initdb.d/01-ivoire.sql
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks: [data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "ivoire"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis:
+    image: redis:7.4-alpine
+    user: redis
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?Renseigner REDIS_PASSWORD dans .env}
+    command:
+      - sh
+      - -ec
+      - |
+        umask 077
+        printf 'requirepass "%s"\n' "$$REDISCLI_AUTH" > /tmp/redis.conf
+        exec redis-server /tmp/redis.conf --appendonly yes
+    volumes:
+      - redis_data:/data
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -qx PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  migrate:
+    build: ./backend
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: &database_url postgresql+psycopg://ivoire:${APP_DB_PASSWORD:?Renseigner APP_DB_PASSWORD dans .env}@postgres:5432/ivoire
+    networks: [data]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    build: ./backend
+    environment:
+      APP_ENV: local
+      APP_ORIGIN: http://localhost:3000
+      DATABASE_URL: *database_url
+      REDIS_URL: redis://:${REDIS_PASSWORD:?Renseigner REDIS_PASSWORD dans .env}@redis:6379/0
+    networks: [app, data]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/v1/health/ready', timeout=3)"
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
+  web:
+    build:
+      context: ./frontend
+      args:
+        API_INTERNAL_URL: http://api:8000
+    environment:
+      API_INTERNAL_URL: http://api:8000
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks: [app]
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 5s
+      timeout: 4s
+      retries: 12
+
+configs:
+  init_db:
+    content: |
+      \getenv app_password APP_DB_PASSWORD
+      CREATE ROLE ivoire LOGIN PASSWORD :'app_password';
+      ALTER DATABASE ivoire OWNER TO ivoire;
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  app:
+  data:
+    internal: true

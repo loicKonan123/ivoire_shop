@@ -1,0 +1,117 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      APP_ENV: local
+      APP_ORIGIN: http://127.0.0.1:3000
+      API_INTERNAL_URL: http://127.0.0.1:8000
+      NEXT_TELEMETRY_DISABLED: "1"
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: ci-${{ github.run_id }}-${{ github.run_attempt }}
+        ports:
+          - "127.0.0.1:5432:5432"
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 3s --health-timeout 3s --health-retries 20
+      redis:
+        image: redis:7.4-alpine
+        ports:
+          - "127.0.0.1:6379:6379"
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 3s --health-timeout 3s --health-retries 20
+    steps:
+      - name: Isoler les données de Pytest et Playwright
+        env:
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+          REDIS_CONTAINER: ${{ job.services.redis.id }}
+        run: |
+          export APP_DB_PASSWORD="$(openssl rand -hex 32)"
+          REDIS_PASSWORD="$(openssl rand -hex 32)"
+          echo "::add-mask::$APP_DB_PASSWORD"
+          echo "::add-mask::$REDIS_PASSWORD"
+          docker exec -i -e APP_DB_PASSWORD "$POSTGRES_CONTAINER" psql -U postgres -v ON_ERROR_STOP=1 <<'SQL'
+          \getenv app_password APP_DB_PASSWORD
+          CREATE ROLE ivoire LOGIN PASSWORD :'app_password';
+          CREATE DATABASE ivoire_test OWNER ivoire;
+          CREATE DATABASE ivoire_e2e_test OWNER ivoire;
+          ALTER ROLE postgres PASSWORD NULL;
+          SQL
+          printf '%s' "$REDIS_PASSWORD" | docker exec -i "$REDIS_CONTAINER" redis-cli -x CONFIG SET requirepass
+          {
+            echo "DATABASE_URL=postgresql+psycopg://ivoire:$APP_DB_PASSWORD@127.0.0.1:5432/ivoire_test"
+            echo "REDIS_URL=redis://:$REDIS_PASSWORD@127.0.0.1:6379/1"
+            echo "E2E_DATABASE_URL=postgresql+psycopg://ivoire:$APP_DB_PASSWORD@127.0.0.1:5432/ivoire_e2e_test"
+            echo "E2E_REDIS_URL=redis://:$REDIS_PASSWORD@127.0.0.1:6379/2"
+          } >> "$GITHUB_ENV"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+      - name: Contrôler le code, les migrations et les tests API
+        working-directory: backend
+        run: |
+          python -m pip install --require-hashes -r requirements-dev.txt
+          ruff check .
+          ruff format --check .
+          alembic upgrade head
+          alembic check
+          pytest -q
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Contrôler et compiler le site
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run check
+          npm run build
+          npx --no-install playwright install --with-deps chromium
+      - name: Tester le site avec son API et ses propres données
+        working-directory: backend
+        run: |
+          export DATABASE_URL="$E2E_DATABASE_URL" REDIS_URL="$E2E_REDIS_URL"
+          alembic upgrade head
+          uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-proxy-headers &
+          api_pid=$!
+          trap 'kill "$api_pid" 2>/dev/null || true' EXIT
+          curl -fsS --retry 20 --retry-delay 1 --retry-connrefused --max-time 5 "$API_INTERNAL_URL/api/v1/health/ready"
+          npm --prefix ../frontend run test:e2e
+
+  compose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Générer les secrets éphémères de Compose
+        run: |
+          for name in POSTGRES_PASSWORD APP_DB_PASSWORD REDIS_PASSWORD; do
+            value="$(openssl rand -hex 32)"
+            echo "::add-mask::$value"
+            echo "$name=$value" >> "$GITHUB_ENV"
+          done
+      - name: Construire les images et tester le démarrage complet
+        run: |
+          docker compose config --quiet
+          docker compose up --build --wait --wait-timeout 120
+          curl -fsS --max-time 10 http://localhost:3000/api/v1/health/ready
+      - name: Nettoyer les conteneurs et volumes de cette exécution
+        if: always()
+        run: docker compose down --volumes
